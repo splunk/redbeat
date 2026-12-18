@@ -3,14 +3,45 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
+from celery.schedules import schedule
 
 from redbeat.decoder import RedBeatJSONEncoder
+from redbeat.schedulers import RedBeatSchedulerEntry
 from tests.test_jitter_concurrent_updates import app as efficiency_app
 from tests.test_jitter_concurrent_updates import create_entry, load
 from tests.test_jitter_integration import NOW
 from tests.test_jitter_integration import app as redis_app  # noqa: F401
 
 app = efficiency_app
+
+
+@pytest.mark.parametrize(
+    'operation, expected_reads', [('save_guarded', 2), ('request_run', 1), ('update_definition', 1)]
+)
+def test_guarded_operations_batch_hash_reads(app, operation, expected_reads):
+    if operation == 'save_guarded':
+        entry = RedBeatSchedulerEntry(
+            'ordinary-entry', 'tasks.test', schedule(60, app=app), app=app
+        ).save_guarded(create=True)
+    else:
+        entry = create_entry(app)
+
+    pipeline_class = type(app.redbeat_redis.pipeline())
+    execute_command = pipeline_class.execute_command
+    reads = []
+
+    def record(pipe, command, *args, **kwargs):
+        if command in ('HGET', 'HMGET'):
+            reads.append(command)
+        return execute_command(pipe, command, *args, **kwargs)
+
+    with patch.object(pipeline_class, 'execute_command', record):
+        if operation == 'request_run':
+            entry.request_run(NOW + timedelta(seconds=20))
+        else:
+            getattr(entry, operation)()
+
+    assert reads == ['HMGET'] * expected_reads
 
 
 @pytest.mark.parametrize('run_immediately', [False, True])
@@ -149,22 +180,22 @@ def test_identical_definition_rejects_identical_timing_same_key_replacement(app)
 def test_noop_definition_does_not_replace_a_concurrent_payload_update(app):
     entry = create_entry(app, kwargs={'value': 'old'})
     pipeline_class = type(app.redbeat_redis.pipeline())
-    hget = pipeline_class.hget
+    hmget = pipeline_class.hmget
     changed = []
 
-    def update_after_read(pipe, *args, **kwargs):
-        value = hget(pipe, *args, **kwargs)
-        if not changed and args == (entry.key, 'definition'):
-            definition = entry.decode_definition(value)
+    def update_after_read(pipe, key, fields):
+        values = hmget(pipe, key, fields)
+        if not changed and key == entry.key and 'definition' in fields:
+            definition = entry.decode_definition(values[fields.index('definition')])
             definition['kwargs'] = {'value': 'new'}
             app.redbeat_redis.hset(
                 entry.key, 'definition', json.dumps(definition, cls=RedBeatJSONEncoder)
             )
             changed.append(True)
-        return value
+        return values
 
     with (
-        patch.object(pipeline_class, 'hget', update_after_read),
+        patch.object(pipeline_class, 'hmget', update_after_read),
         patch.object(pipeline_class, 'execute') as execute,
     ):
         entry.update_definition()

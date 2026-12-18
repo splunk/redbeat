@@ -390,11 +390,8 @@ class RedBeatSchedulerEntry(ScheduleEntry):
     def from_key(cls, key, app=None):
         ensure_conf(app)
         with get_redis(app).pipeline() as pipe:
-            pipe.hget(key, 'definition')
-            pipe.hget(key, 'meta')
-            pipe.hget(key, 'jitter_fingerprint')
-            pipe.hget(key, 'entry_id')
-            definition, meta, fingerprint, entry_id = pipe.execute()
+            pipe.hmget(key, ('definition', 'meta', 'jitter_fingerprint', 'entry_id'))
+            definition, meta, fingerprint, entry_id = pipe.execute()[0]
         entry_id = cls.decode_json(entry_id)
         fingerprint = cls.decode_json(fingerprint)
 
@@ -559,9 +556,10 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         """
         with get_redis(self.app).pipeline(transaction=True) as pipe:
             pipe.watch(self.key)
-            definition = pipe.hget(self.key, 'definition')
-            fingerprint = self.decode_json(pipe.hget(self.key, 'jitter_fingerprint'))
-            entry_id = pipe.hget(self.key, 'entry_id')
+            definition, raw_fingerprint, entry_id = pipe.hmget(
+                self.key, ('definition', 'jitter_fingerprint', 'entry_id')
+            )
+            fingerprint = self.decode_json(raw_fingerprint)
             if create:
                 if pipe.exists(self.key):
                     raise EntryAlreadyExists('Cannot replace an existing schedule hash')
@@ -739,10 +737,10 @@ class RedBeatSchedulerEntry(ScheduleEntry):
 
         with get_redis(self.app).pipeline(transaction=True) as pipe:
             pipe.watch(self.key)
-            raw_definition = pipe.hget(self.key, 'definition')
-            current_fingerprint = self.decode_json(pipe.hget(self.key, 'jitter_fingerprint'))
-            raw_meta = pipe.hget(self.key, 'meta')
-            entry_id = pipe.hget(self.key, 'entry_id')
+            raw_definition, raw_fingerprint, raw_meta, entry_id = pipe.hmget(
+                self.key, ('definition', 'jitter_fingerprint', 'meta', 'entry_id')
+            )
+            current_fingerprint = self.decode_json(raw_fingerprint)
             if not raw_definition:
                 raise KeyError(self.key)
             current = self.decode_definition(raw_definition)
@@ -811,9 +809,10 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         """
         with get_redis(self.app).pipeline(transaction=True) as pipe:
             pipe.watch(self.key)
-            raw_definition = pipe.hget(self.key, 'definition')
-            fingerprint = self.decode_json(pipe.hget(self.key, 'jitter_fingerprint'))
-            entry_id = pipe.hget(self.key, 'entry_id')
+            raw_definition, raw_fingerprint, entry_id = pipe.hmget(
+                self.key, ('definition', 'jitter_fingerprint', 'entry_id')
+            )
+            fingerprint = self.decode_json(raw_fingerprint)
             if not raw_definition:
                 raise KeyError(self.key)
 
@@ -967,10 +966,10 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         """
         with get_redis(self.app).pipeline(transaction=True) as pipe:
             pipe.watch(self.key)
-            raw_definition = pipe.hget(self.key, 'definition')
-            fingerprint = self.decode_json(pipe.hget(self.key, 'jitter_fingerprint'))
-            raw_meta = pipe.hget(self.key, 'meta')
-            entry_id = pipe.hget(self.key, 'entry_id')
+            raw_definition, raw_fingerprint, raw_meta, entry_id = pipe.hmget(
+                self.key, ('definition', 'jitter_fingerprint', 'meta', 'entry_id')
+            )
+            fingerprint = self.decode_json(raw_fingerprint)
             if not raw_definition:
                 raise KeyError(self.key)
 

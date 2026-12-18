@@ -173,3 +173,21 @@ def test_first_due_removes_stale_immediate_membership(app):
     assert entry.key == key
     assert not app.redbeat_redis.sismember('run_immediately', key)
     assert app.redbeat_redis.sismember('run_immediately', 'unrelated-entry')
+
+
+def test_phased_reservation_reads_hash_in_one_command(app):
+    entry = create_entry(app)
+    due = NOW + timedelta(seconds=20)
+    app.now = lambda: due
+
+    before = app.redbeat_redis.info('commandstats')
+    reserved = next(entry)
+    after = app.redbeat_redis.info('commandstats')
+
+    reads = [
+        after.get(command, {}).get('calls', 0) - before.get(command, {}).get('calls', 0)
+        for command in ('cmdstat_hget', 'cmdstat_hmget')
+    ]
+    assert reads == [0, 1]
+    assert reserved.last_run_at == due
+    assert reserved.total_run_count == 1
