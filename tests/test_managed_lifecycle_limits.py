@@ -507,7 +507,7 @@ def test_creation_identity_adds_no_unknown_fields_for_legacy_constructor(app, ph
     assert legacy.kwargs == entry.kwargs
 
 
-def test_entry_load_uses_one_hash_read_and_preserves_creation_identity(app):
+def test_entry_load_uses_existing_hget_pattern_and_preserves_creation_identity(app):
     entry = create_entry(app, kwargs={'payload': 'current'})
     pipeline_class = type(app.redbeat_redis.pipeline())
     original_execute = pipeline_class.execute
@@ -522,7 +522,10 @@ def test_entry_load_uses_one_hash_read_and_preserves_creation_identity(app):
         loaded = load(entry)
 
     assert commands == [
-        ('HMGET', entry.key, 'definition', 'meta', 'jitter_fingerprint', 'entry_id'),
+        ('HGET', entry.key, 'definition'),
+        ('HGET', entry.key, 'meta'),
+        ('HGET', entry.key, 'jitter_fingerprint'),
+        ('HGET', entry.key, 'entry_id'),
     ]
     assert loaded.entry_id == entry.entry_id
     assert loaded.kwargs == entry.kwargs

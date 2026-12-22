@@ -16,9 +16,9 @@ app = efficiency_app
 
 
 @pytest.mark.parametrize(
-    'operation, expected_reads', [('save_guarded', 2), ('request_run', 1), ('update_definition', 1)]
+    'operation, expected_reads', [('save_guarded', 7), ('request_run', 4), ('update_definition', 3)]
 )
-def test_guarded_operations_batch_hash_reads(app, operation, expected_reads):
+def test_guarded_operations_read_hash_fields_with_hget(app, operation, expected_reads):
     if operation == 'save_guarded':
         entry = RedBeatSchedulerEntry(
             'ordinary-entry', 'tasks.test', schedule(60, app=app), app=app
@@ -41,7 +41,7 @@ def test_guarded_operations_batch_hash_reads(app, operation, expected_reads):
         else:
             getattr(entry, operation)()
 
-    assert reads == ['HMGET'] * expected_reads
+    assert reads == ['HGET'] * expected_reads
 
 
 @pytest.mark.parametrize('run_immediately', [False, True])
@@ -180,22 +180,22 @@ def test_identical_definition_rejects_identical_timing_same_key_replacement(app)
 def test_noop_definition_does_not_replace_a_concurrent_payload_update(app):
     entry = create_entry(app, kwargs={'value': 'old'})
     pipeline_class = type(app.redbeat_redis.pipeline())
-    hmget = pipeline_class.hmget
+    hget = pipeline_class.hget
     changed = []
 
-    def update_after_read(pipe, key, fields):
-        values = hmget(pipe, key, fields)
-        if not changed and key == entry.key and 'definition' in fields:
-            definition = entry.decode_definition(values[fields.index('definition')])
+    def update_after_read(pipe, *args, **kwargs):
+        value = hget(pipe, *args, **kwargs)
+        if not changed and args == (entry.key, 'definition'):
+            definition = entry.decode_definition(value)
             definition['kwargs'] = {'value': 'new'}
             app.redbeat_redis.hset(
                 entry.key, 'definition', json.dumps(definition, cls=RedBeatJSONEncoder)
             )
             changed.append(True)
-        return values
+        return value
 
     with (
-        patch.object(pipeline_class, 'hmget', update_after_read),
+        patch.object(pipeline_class, 'hget', update_after_read),
         patch.object(pipeline_class, 'execute') as execute,
     ):
         entry.update_definition()

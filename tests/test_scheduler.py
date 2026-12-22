@@ -262,6 +262,14 @@ class NotSentinelRedBeatCase(AppCase):
         redis_client = get_redis(app=self.app)
         assert 'Sentinel' not in str(redis_client.connection_pool)
 
+    def test_cached_client_skips_option_resolution(self):
+        redis_client = get_redis(app=self.app)
+
+        with mock.patch.object(self.app.redbeat_conf, 'is_key_in_conf') as has_option:
+            assert get_redis(app=self.app) is redis_client
+
+        has_option.assert_not_called()
+
 
 class RetryPeriodRedBeatCase(AppCase):
     config_dict = {
@@ -467,6 +475,20 @@ class SeparateOptionsForSchedulerCase(AppCase):
     def test_sentinel_scheduler(self):
         redis_client = get_redis(app=self.app)
         assert 'Sentinel' in str(redis_client.connection_pool)
+
+    def test_sentinel_refresh_skips_option_resolution(self):
+        redis_client = get_redis(app=self.app)
+        sentinel = self.app.redbeat_sentinel
+
+        with (
+            mock.patch.object(sentinel, 'master_for', wraps=sentinel.master_for) as master_for,
+            mock.patch.object(self.app.redbeat_conf, 'is_key_in_conf') as has_option,
+        ):
+            refreshed_client = get_redis(app=self.app)
+
+        master_for.assert_called_once()
+        assert refreshed_client is not redis_client
+        has_option.assert_not_called()
 
 
 class SSLConnectionToRedis(AppCase):

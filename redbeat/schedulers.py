@@ -156,22 +156,21 @@ def get_redis(app=None):
     redis_options = dict(conf.redbeat_redis_options)
     retry_period = redis_options.pop('retry_period', None)
 
-    passthrough_options = {
-        key: value for key, value in redis_options.items() if key not in REDBEAT_INTERNAL_OPTIONS
-    }
-    if conf.is_key_in_conf('redbeat_redis_options'):
-        # options were addressed to redbeat: pass everything except redbeat's
-        # own keys through to the client, which validates its own arguments
-        connection_options = passthrough_options
-        skipped_options = {}
-    else:
-        # options inherited from broker_transport_options belong to the broker
-        # and are not forwarded to the client, as before 2.4.0; the sentinel
-        # and cluster branches below still consume them
-        connection_options = {}
-        skipped_options = passthrough_options
-
     if not hasattr(app, REDBEAT_REDIS_KEY) or getattr(app, REDBEAT_REDIS_KEY) is None:
+        passthrough_options = {
+            key: value
+            for key, value in redis_options.items()
+            if key not in REDBEAT_INTERNAL_OPTIONS
+        }
+        if conf.is_key_in_conf('redbeat_redis_options'):
+            # Forward explicitly configured options except those RedBeat consumes.
+            connection_options = passthrough_options
+            skipped_options = {}
+        else:
+            # Sentinel and Cluster may still consume inherited broker options.
+            connection_options = {}
+            skipped_options = passthrough_options
+
         if redis_options.get('cluster', False):
             from redis.cluster import RedisCluster
 
@@ -390,8 +389,11 @@ class RedBeatSchedulerEntry(ScheduleEntry):
     def from_key(cls, key, app=None):
         ensure_conf(app)
         with get_redis(app).pipeline() as pipe:
-            pipe.hmget(key, ('definition', 'meta', 'jitter_fingerprint', 'entry_id'))
-            definition, meta, fingerprint, entry_id = pipe.execute()[0]
+            pipe.hget(key, 'definition')
+            pipe.hget(key, 'meta')
+            pipe.hget(key, 'jitter_fingerprint')
+            pipe.hget(key, 'entry_id')
+            definition, meta, fingerprint, entry_id = pipe.execute()
         entry_id = cls.decode_json(entry_id)
         fingerprint = cls.decode_json(fingerprint)
 
@@ -556,10 +558,9 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         """
         with get_redis(self.app).pipeline(transaction=True) as pipe:
             pipe.watch(self.key)
-            definition, raw_fingerprint, entry_id = pipe.hmget(
-                self.key, ('definition', 'jitter_fingerprint', 'entry_id')
-            )
-            fingerprint = self.decode_json(raw_fingerprint)
+            definition = pipe.hget(self.key, 'definition')
+            fingerprint = self.decode_json(pipe.hget(self.key, 'jitter_fingerprint'))
+            entry_id = pipe.hget(self.key, 'entry_id')
             if create:
                 if pipe.exists(self.key):
                     raise EntryAlreadyExists('Cannot replace an existing schedule hash')
@@ -737,10 +738,10 @@ class RedBeatSchedulerEntry(ScheduleEntry):
 
         with get_redis(self.app).pipeline(transaction=True) as pipe:
             pipe.watch(self.key)
-            raw_definition, raw_fingerprint, raw_meta, entry_id = pipe.hmget(
-                self.key, ('definition', 'jitter_fingerprint', 'meta', 'entry_id')
-            )
-            current_fingerprint = self.decode_json(raw_fingerprint)
+            raw_definition = pipe.hget(self.key, 'definition')
+            current_fingerprint = self.decode_json(pipe.hget(self.key, 'jitter_fingerprint'))
+            raw_meta = pipe.hget(self.key, 'meta')
+            entry_id = pipe.hget(self.key, 'entry_id')
             if not raw_definition:
                 raise KeyError(self.key)
             current = self.decode_definition(raw_definition)
@@ -809,10 +810,9 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         """
         with get_redis(self.app).pipeline(transaction=True) as pipe:
             pipe.watch(self.key)
-            raw_definition, raw_fingerprint, entry_id = pipe.hmget(
-                self.key, ('definition', 'jitter_fingerprint', 'entry_id')
-            )
-            fingerprint = self.decode_json(raw_fingerprint)
+            raw_definition = pipe.hget(self.key, 'definition')
+            fingerprint = self.decode_json(pipe.hget(self.key, 'jitter_fingerprint'))
+            entry_id = pipe.hget(self.key, 'entry_id')
             if not raw_definition:
                 raise KeyError(self.key)
 
@@ -966,10 +966,10 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         """
         with get_redis(self.app).pipeline(transaction=True) as pipe:
             pipe.watch(self.key)
-            raw_definition, raw_fingerprint, raw_meta, entry_id = pipe.hmget(
-                self.key, ('definition', 'jitter_fingerprint', 'meta', 'entry_id')
-            )
-            fingerprint = self.decode_json(raw_fingerprint)
+            raw_definition = pipe.hget(self.key, 'definition')
+            fingerprint = self.decode_json(pipe.hget(self.key, 'jitter_fingerprint'))
+            raw_meta = pipe.hget(self.key, 'meta')
+            entry_id = pipe.hget(self.key, 'entry_id')
             if not raw_definition:
                 raise KeyError(self.key)
 

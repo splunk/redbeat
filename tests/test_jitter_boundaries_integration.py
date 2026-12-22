@@ -175,7 +175,7 @@ def test_first_due_removes_stale_immediate_membership(app):
     assert app.redbeat_redis.sismember('run_immediately', 'unrelated-entry')
 
 
-def test_phased_reservation_reads_hash_in_one_command(app):
+def test_phased_reservation_reads_hash_fields_with_hget(app):
     entry = create_entry(app)
     due = NOW + timedelta(seconds=20)
     app.now = lambda: due
@@ -188,6 +188,26 @@ def test_phased_reservation_reads_hash_in_one_command(app):
         after.get(command, {}).get('calls', 0) - before.get(command, {}).get('calls', 0)
         for command in ('cmdstat_hget', 'cmdstat_hmget')
     ]
-    assert reads == [0, 1]
+    assert reads == [4, 0]
     assert reserved.last_run_at == due
     assert reserved.total_run_count == 1
+
+
+def test_load_reads_schedule_hash_in_transaction(app):
+    entry = create_entry(app)
+    before = app.redbeat_redis.info('commandstats')
+
+    loaded = RedBeatSchedulerEntry.from_key(entry.key, app=app)
+
+    after = app.redbeat_redis.info('commandstats')
+    calls = {
+        command: after.get(command, {}).get('calls', 0) - before.get(command, {}).get('calls', 0)
+        for command in ('cmdstat_hget', 'cmdstat_hmget', 'cmdstat_multi', 'cmdstat_exec')
+    }
+    assert calls == {'cmdstat_hget': 4, 'cmdstat_hmget': 0, 'cmdstat_multi': 1, 'cmdstat_exec': 1}
+    assert loaded.task == 'validation.noop'
+    assert loaded.last_run_at == NOW - timedelta(seconds=40)
+    assert loaded.schedule.run_every == timedelta(seconds=60)
+    assert loaded.total_run_count == 0
+    assert loaded.jitter_fingerprint == FINGERPRINT
+    assert loaded.entry_id == entry.entry_id
