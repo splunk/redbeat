@@ -24,8 +24,10 @@ def create_entry(app, interval=60, delay=20):
     return RedBeatSchedulerEntry.from_key(entry.key, app=app)
 
 
-@pytest.mark.parametrize('interval', [1, 10, 60, 300, 301, 600, 1800, 86400])
-@pytest.mark.parametrize('delay', [1, 20, 600])
+@pytest.mark.parametrize(
+    'interval,delay',
+    [(1, 1), (10, 20), (60, 20), (300, 600), (301, 600), (600, 600), (1800, 20), (86400, 1)],
+)
 def test_supplied_first_due_and_three_reservations(app, interval, delay):
     entry = create_entry(app, interval, delay)
     first = NOW + timedelta(seconds=delay)

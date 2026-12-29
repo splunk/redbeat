@@ -10,7 +10,6 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-import redis
 from celery import Celery
 from celery.schedules import schedule
 from redis import Redis
@@ -58,8 +57,6 @@ def cluster_nodes(tmp_path_factory):
     executable = os.environ.get('REDBEAT_TEST_REDIS_SERVER')
     if not executable:
         pytest.skip('Set REDBEAT_TEST_REDIS_SERVER to an isolated Redis test binary')
-    if tuple(int(part) for part in redis.__version__.split('.')[:2]) < (6, 1):
-        pytest.skip('Managed Cluster transactions require redis-py 6.1 or later')
     executable = shutil.which(executable)
     if not executable:
         pytest.fail('The requested Redis test binary is unavailable')
@@ -383,21 +380,42 @@ def test_cluster_single_hash_definition_update_needs_no_shared_tag(cluster_app):
     ).save()
     app.redbeat_redis.hset(entry.key, 'jitter_fingerprint', json.dumps(POLICY))
     entry = load(entry)
+    index = app.redbeat_conf.schedule_key
+    assert app.redbeat_redis.keyslot(entry.key) != app.redbeat_redis.keyslot(index)
+    app.redbeat_redis.zrem(index, entry.key)
     before = stored_state(entry)
     entry.kwargs = {'updated': True}
-    entry.update_definition()
+    entry.save(guarded=True)
     assert load(entry).kwargs == {'updated': True}
     assert stored_state(entry)[1:] == before[1:]
     pipeline_class = type(app.redbeat_redis.pipeline(transaction=True))
     with patch.object(pipeline_class, 'execute') as execute:
-        entry.update_definition()
+        entry.save(guarded=True)
     execute.assert_not_called()
 
 
-def test_cluster_definition_update_retries_a_real_watch_conflict(cluster_app):
+@pytest.mark.parametrize('offset', [-20, 20])
+def test_cluster_guarded_save_repairs_missing_score_in_same_slot(cluster_app, offset):
+    app = cluster_app
+    due = NOW + timedelta(seconds=offset, microseconds=125000)
+    entry = create_entry(app, due)
+    index = app.redbeat_conf.schedule_key
+    before = stored_state(entry)
+    app.redbeat_redis.zrem(index, entry.key)
+
+    entry.save(guarded=True)
+
+    assert stored_state(entry) == before
+    assert app.redbeat_redis.zscore(index, entry.key) == to_timestamp(due)
+    assert load(entry).last_run_at + entry.schedule.run_every == due
+
+
+def test_cluster_guarded_save_retries_a_real_watch_conflict(cluster_app):
     app = cluster_app
     entry = create_entry(app)
     entry.kwargs = {'updated': True}
+    index = app.redbeat_conf.schedule_key
+    app.redbeat_redis.zrem(index, entry.key)
     pipeline_class = type(app.redbeat_redis.pipeline(transaction=True))
     original_execute = pipeline_class.execute
     attempts = []
@@ -413,10 +431,11 @@ def test_cluster_definition_update_retries_a_real_watch_conflict(cluster_app):
         return original_execute(pipe, *args, **kwargs)
 
     with patch.object(pipeline_class, 'execute', conflict_once):
-        entry.update_definition()
+        entry.save(guarded=True)
     assert len(attempts) == 2
     assert load(entry).kwargs == {'updated': True}
     assert load(entry).total_run_count == 7
+    assert app.redbeat_redis.zscore(index, entry.key) == to_timestamp(NOW + timedelta(seconds=60))
 
 
 def test_cluster_reservation_retries_without_replacing_new_payload(cluster_app):

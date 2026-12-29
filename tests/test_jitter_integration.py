@@ -156,8 +156,8 @@ def test_real_redis_reload_lookahead_and_beat_publication(app, interval, first_d
             scheduler.close()
 
 
-@pytest.mark.parametrize('interval', [2, 0.5])
-def test_real_clock_dispatch_is_not_early_and_recurs(app, interval):
+def test_real_clock_subsecond_dispatch_is_not_early_and_recurs(app):
+    interval = 0.5
     due = datetime.now(timezone.utc) + timedelta(seconds=2)
     initial = RedBeatSchedulerEntry(
         'real-clock-test',

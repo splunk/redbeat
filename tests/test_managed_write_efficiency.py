@@ -16,13 +16,16 @@ app = efficiency_app
 
 
 @pytest.mark.parametrize(
-    'operation, expected_reads', [('save_guarded', 7), ('request_run', 4), ('update_definition', 3)]
+    'operation, expected_reads',
+    [('create_guarded', 5), ('save_guarded', 7), ('request_run', 4), ('update_definition', 3)],
 )
 def test_guarded_operations_read_hash_fields_with_hget(app, operation, expected_reads):
-    if operation == 'save_guarded':
+    if operation in ('create_guarded', 'save_guarded'):
         entry = RedBeatSchedulerEntry(
             'ordinary-entry', 'tasks.test', schedule(60, app=app), app=app
-        ).save_guarded(create=True)
+        )
+        if operation == 'save_guarded':
+            entry = entry.save_guarded(create=True)
     else:
         entry = create_entry(app)
 
@@ -36,7 +39,9 @@ def test_guarded_operations_read_hash_fields_with_hget(app, operation, expected_
         return execute_command(pipe, command, *args, **kwargs)
 
     with patch.object(pipeline_class, 'execute_command', record):
-        if operation == 'request_run':
+        if operation == 'create_guarded':
+            entry.save_guarded(create=True)
+        elif operation == 'request_run':
             entry.request_run(NOW + timedelta(seconds=20))
         else:
             getattr(entry, operation)()

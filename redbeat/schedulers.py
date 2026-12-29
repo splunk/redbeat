@@ -181,9 +181,7 @@ def get_redis(app=None):
                 connection_kwargs['ssl'] = True
                 connection_kwargs.update(conf.redis_use_ssl)
 
-            # Pass username via connection_kwargs rather than as a direct named argument
-            # because redis<3.4.0 does not support username in the Sentinel constructor,
-            # and redbeat supports redis>=3.2.
+            # The data-node username is separate from credentials in sentinel_kwargs.
             username = redis_options.get('username')
             if username is not None:
                 connection_kwargs['username'] = username
@@ -316,6 +314,7 @@ class RedBeatConfig:
 
 class RedBeatSchedulerEntry(ScheduleEntry):
     _meta = None
+    _saved_definition = None
 
     def __init__(
         self,
@@ -331,6 +330,7 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         jitter_fingerprint=None,
         first_run_kwargs=None,
         entry_id=None,
+        _saved_definition=None,
         **clsargs,
     ):
         super().__init__(
@@ -348,6 +348,8 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         self.jitter_fingerprint = jitter_fingerprint
         self.first_run_kwargs = dict(first_run_kwargs or {})
         self.entry_id = entry_id
+        if _saved_definition is not None:
+            self._saved_definition = _saved_definition
         ensure_conf(self.app)
 
     @staticmethod
@@ -400,7 +402,8 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         if not definition:
             raise KeyError(key)
 
-        definition = cls.decode_definition(definition)
+        raw_definition = definition
+        definition = cls.decode_definition(raw_definition)
         meta = cls.decode_meta(meta)
         definition.update(meta)
 
@@ -413,6 +416,8 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         )
         # celery.ScheduleEntry sets last_run_at = utcnow(), which is confusing and wrong
         entry.last_run_at = meta['last_run_at']
+        if fingerprint:
+            entry._saved_definition = raw_definition
 
         return entry
 
@@ -490,7 +495,19 @@ class RedBeatSchedulerEntry(ScheduleEntry):
     def rank(self):
         return get_redis(self.app).zrank(self.app.redbeat_conf.schedule_key, self.key)
 
-    def save(self):
+    def save(self, *, guarded=False):
+        """
+        Save an entry, optionally checking an existing entry's identity and policy.
+
+        Guarded saves retain the timing and pending requests of managed entries
+        and restore missing schedule scores when the stored deadline is known.
+        An ordinary guarded save returns a freshly loaded entry.
+        """
+        if guarded:
+            if self.jitter_fingerprint:
+                return self.update_definition(repair_score=True)
+            return self.save_guarded()
+
         definition = {
             'name': self.name,
             'task': self.task,
@@ -501,23 +518,23 @@ class RedBeatSchedulerEntry(ScheduleEntry):
             'enabled': self.enabled,
             'run_immediately': self.run_immediately,
         }
-        meta = {
-            'last_run_at': self.last_run_at,
-        }
+        meta = {'last_run_at': self.last_run_at}
         if self.first_run_kwargs:
             definition['first_run_kwargs'] = dict(self.first_run_kwargs)
         immediate = self._strtobool(self.run_immediately)
+        encoded_definition = json.dumps(definition, cls=RedBeatJSONEncoder)
         with get_redis(self.app).pipeline() as pipe:
-            pipe.hset(self.key, 'definition', json.dumps(definition, cls=RedBeatJSONEncoder))
+            pipe.hset(self.key, 'definition', encoded_definition)
             pipe.hsetnx(self.key, 'meta', json.dumps(meta, cls=RedBeatJSONEncoder))
             pipe.zadd(self.app.redbeat_conf.schedule_key, {self.key: self.score})
             if immediate:
-                # An ordinary immediate save must not inherit a delayed policy.
+                # An ordinary immediate write must clear any delayed policy.
                 pipe.hdel(self.key, 'jitter_fingerprint')
                 pipe.sadd("run_immediately", self.key)
             pipe.execute()
         if immediate:
             self.jitter_fingerprint = None
+        self._saved_definition = encoded_definition if self.jitter_fingerprint else None
         return self
 
     def delete(self):
@@ -558,14 +575,16 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         """
         with get_redis(self.app).pipeline(transaction=True) as pipe:
             pipe.watch(self.key)
+            # Keep Redis's type and permission checks on the entry key during creation.
             definition = pipe.hget(self.key, 'definition')
-            fingerprint = self.decode_json(pipe.hget(self.key, 'jitter_fingerprint'))
-            entry_id = pipe.hget(self.key, 'entry_id')
             if create:
                 if pipe.exists(self.key):
                     raise EntryAlreadyExists('Cannot replace an existing schedule hash')
+                fingerprint = None
                 entry_id = str(uuid4())
             else:
+                fingerprint = self.decode_json(pipe.hget(self.key, 'jitter_fingerprint'))
+                entry_id = pipe.hget(self.key, 'entry_id')
                 if not definition:
                     raise KeyError(self.key)
                 self._check_entry(entry_id)
@@ -601,14 +620,14 @@ class RedBeatSchedulerEntry(ScheduleEntry):
             'name': self.name,
             'task': self.task,
             'args': self.args,
-            'kwargs': dict(self.kwargs),
-            'options': self.options,
+            'kwargs': dict(self.kwargs or {}),
+            'options': self.options or {},
             'schedule': self.schedule,
             'enabled': self.enabled,
             'run_immediately': self.run_immediately,
         }
 
-    def _validate_due_time(self, due):
+    def _validate_due_time(self, due, schedule=None):
         """
         Check an explicit interval deadline and normalize it to UTC.
 
@@ -617,15 +636,18 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         retains microseconds while the schedule index uses whole seconds.
 
         :param due: Requested timezone-aware datetime
+        :param schedule: Effective interval schedule, or this entry's schedule
 
         :return: The same instant in UTC, retaining microseconds
         :raises ValueError: If the interval or due time is unsupported
         """
-        interval = getattr(self.schedule, 'run_every', None)
+        if schedule is None:
+            schedule = self.schedule
+        interval = getattr(schedule, 'run_every', None)
         if (
             not isinstance(interval, timedelta)
             or interval <= timedelta(0)
-            or getattr(self.schedule, 'relative', False)
+            or getattr(schedule, 'relative', False)
         ):
             raise ValueError('Explicit timing requires a positive non-relative interval')
         if not isinstance(due, datetime) or due.utcoffset() is None:
@@ -676,6 +698,7 @@ class RedBeatSchedulerEntry(ScheduleEntry):
             'last_run_at': first_due - self.schedule.run_every,
             'total_run_count': self.total_run_count,
         }
+        encoded_definition = json.dumps(definition, cls=RedBeatJSONEncoder)
         with get_redis(self.app).pipeline(transaction=True) as pipe:
             pipe.watch(self.key)
             if pipe.exists(self.key):
@@ -683,7 +706,7 @@ class RedBeatSchedulerEntry(ScheduleEntry):
             # Save the chosen first time and matching run information together.
             # Ordinary save() can calculate a different first time.
             pipe.multi()
-            pipe.hset(self.key, 'definition', json.dumps(definition, cls=RedBeatJSONEncoder))
+            pipe.hset(self.key, 'definition', encoded_definition)
             pipe.hset(self.key, 'meta', json.dumps(meta, cls=RedBeatJSONEncoder))
             pipe.hset(self.key, 'jitter_fingerprint', json.dumps(fingerprint))
             pipe.hset(self.key, 'entry_id', json.dumps(entry_id))
@@ -696,6 +719,7 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         self.jitter_fingerprint = fingerprint
         self.first_run_kwargs = first_run_kwargs
         self.entry_id = entry_id
+        self._saved_definition = encoded_definition
         return self
 
     @_retry_watch_conflicts
@@ -706,6 +730,8 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         Request a managed run using the earliest pending request deadline.
 
         Repeated delayed requests keep the earliest due and latest payload.
+        Fields the caller has not changed since loading the entry retain their
+        current stored values.
         To request an urgent run, pass the current time as due. A later request
         cannot postpone it, though the latest request still supplies the payload.
         The existing immediate flag marks an accepted managed request. Its
@@ -747,10 +773,43 @@ class RedBeatSchedulerEntry(ScheduleEntry):
             current = self.decode_definition(raw_definition)
             self._check_entry(entry_id)
             self._check_policy(current_fingerprint)
-            if fingerprint is None and current['schedule'] != self.schedule:
+            definition = self._jitter_definition()
+            saved_definition = self._saved_definition
+            if isinstance(saved_definition, str) and isinstance(raw_definition, bytes):
+                saved_definition = saved_definition.encode()
+            if saved_definition is not None and saved_definition != raw_definition:
+                # Preserve concurrent changes to fields the caller did not edit.
+                previous = json.loads(saved_definition)
+                merged = dict(current)
+                merged.setdefault('args', None)
+                merged.setdefault('enabled', True)
+                for field in ('kwargs', 'options'):
+                    # Older definitions may omit these fields or store null.
+                    previous[field] = previous.get(field) or {}
+                    merged[field] = current.get(field) or {}
+                for field, value in definition.items():
+                    if field == 'enabled':
+                        changed = self._strtobool(value) != self._strtobool(
+                            previous.get(field, True)
+                        )
+                    else:
+                        changed = json.dumps(value, cls=RedBeatJSONEncoder) != json.dumps(
+                            previous.get(field)
+                        )
+                    if changed:
+                        merged[field] = value
+                definition = merged
+            elif 'target' in current:
+                definition['target'] = current['target']
+            effective_schedule = definition['schedule']
+            if fingerprint is None and current['schedule'] != effective_schedule:
                 raise ValueError('Changing a request interval requires its applied policy')
             if not current_fingerprint:
                 raise ValueError('A managed update requires an applied jitter policy')
+            if effective_schedule is not self.schedule:
+                self._validate_due_time(due, schedule=effective_schedule)
+                if effective_schedule == self.schedule:
+                    effective_schedule = self.schedule
 
             current_meta = self.decode_meta(raw_meta)
             # A caller may have read these arguments before the first reservation.
@@ -763,18 +822,19 @@ class RedBeatSchedulerEntry(ScheduleEntry):
                 # Read its due using the old interval before applying an interval edit.
                 accepted_due = current_meta['last_run_at'] + current['schedule'].run_every
                 due = min(due, accepted_due)
-            definition = self._jitter_definition()
+            definition.pop('first_run_kwargs', None)
             if first_run_kwargs:
                 definition['first_run_kwargs'] = first_run_kwargs
             # Mark this as a requested run and save when it should happen below.
             # Reuse the existing fields rather than create a separate request record.
             definition['run_immediately'] = 'True'
             meta = {
-                'last_run_at': due - self.schedule.run_every,
+                'last_run_at': due - effective_schedule.run_every,
                 'total_run_count': current_meta.get('total_run_count', 0),
             }
+            encoded_definition = json.dumps(definition, cls=RedBeatJSONEncoder)
             pipe.multi()
-            pipe.hset(self.key, 'definition', json.dumps(definition, cls=RedBeatJSONEncoder))
+            pipe.hset(self.key, 'definition', encoded_definition)
             pipe.hset(self.key, 'meta', json.dumps(meta, cls=RedBeatJSONEncoder))
             if applied_fingerprint != current_fingerprint:
                 pipe.hset(self.key, 'jitter_fingerprint', json.dumps(applied_fingerprint))
@@ -786,29 +846,40 @@ class RedBeatSchedulerEntry(ScheduleEntry):
             else:
                 pipe.srem('run_immediately', self.key)
             pipe.execute()
+        if effective_schedule is not self.schedule:
+            effective_schedule.app = self.app
+            self.schedule = effective_schedule
+        for field in ('task', 'args', 'kwargs', 'options', 'enabled'):
+            setattr(self, field, definition[field])
+        if 'target' in definition:
+            self.target = definition['target']
         self.run_immediately = definition['run_immediately']
         self.first_run_kwargs = first_run_kwargs
         self.jitter_fingerprint = applied_fingerprint
         self.last_run_at = meta['last_run_at']
         self.total_run_count = meta['total_run_count']
+        self._saved_definition = encoded_definition
         return self
 
     @_retry_watch_conflicts
-    def update_definition(self):
+    def update_definition(self, *, repair_score=False):
         """
         Update a managed entry's payload without changing its saved timing.
 
         The immediate flag and pending first-invocation arguments remain as stored.
-        Metadata, fingerprint, due score, and immediate-set membership are
-        untouched. This operation does not request a run. A definition that
-        serializes identically to the stored JSON does not need another write.
+        Metadata, fingerprint and immediate-set membership are untouched.
         Redis write conflicts allow three total attempts, at most two retries.
 
+        :param repair_score: Restore a missing score from known timing when
+            the index and definition can be updated in one transaction
         :return: This entry after saving the updated definition
         :raises KeyError: If the schedule is missing or its creation identity changed
         :raises ValueError: If the interval or applied policy is incompatible
         """
-        with get_redis(self.app).pipeline(transaction=True) as pipe:
+        connection = get_redis(self.app)
+        schedule_key = self.app.redbeat_conf.schedule_key
+        keyslot = getattr(connection, 'keyslot', None) if repair_score else None
+        with connection.pipeline(transaction=True) as pipe:
             pipe.watch(self.key)
             raw_definition = pipe.hget(self.key, 'definition')
             fingerprint = self.decode_json(pipe.hget(self.key, 'jitter_fingerprint'))
@@ -817,7 +888,6 @@ class RedBeatSchedulerEntry(ScheduleEntry):
                 raise KeyError(self.key)
 
             current = self.decode_definition(raw_definition)
-
             self._check_entry(entry_id)
             self._check_policy(fingerprint)
             if current['schedule'] != self.schedule:
@@ -827,20 +897,29 @@ class RedBeatSchedulerEntry(ScheduleEntry):
 
             first_run_kwargs = current.get('first_run_kwargs', {})
             definition = self._jitter_definition()
-            # A refresh may have been requested while this update was prepared.
-            # Keep that request and any arguments still waiting for their first run.
+            # Keep pending requests and their first-run arguments.
             if first_run_kwargs:
                 definition['first_run_kwargs'] = dict(first_run_kwargs)
             definition['run_immediately'] = current.get('run_immediately', 'False')
             encoded_definition = json.dumps(definition, cls=RedBeatJSONEncoder)
-            # Compare JSON text so byte responses work and argument type changes are kept.
-            if encoded_definition != json.dumps(json.loads(raw_definition)):
+            # Compare JSON text to preserve argument type changes.
+            definition_changed = encoded_definition != json.dumps(json.loads(raw_definition))
+            score = None
+            if repair_score and (keyslot is None or keyslot(self.key) == keyslot(schedule_key)):
+                last_run_at = self.decode_meta(pipe.hget(self.key, 'meta')).get('last_run_at')
+                if last_run_at is not None:
+                    score = to_timestamp(last_run_at + current['schedule'].run_every)
+            if definition_changed or score is not None:
                 pipe.multi()
-                pipe.hset(self.key, 'definition', encoded_definition)
+                if definition_changed:
+                    pipe.hset(self.key, 'definition', encoded_definition)
+                if score is not None:
+                    pipe.zadd(schedule_key, {self.key: score}, nx=True)
                 pipe.execute()
         self.kwargs = definition['kwargs']
         self.run_immediately = definition['run_immediately']
         self.first_run_kwargs = dict(first_run_kwargs)
+        self._saved_definition = encoded_definition
 
         return self
 
@@ -1080,9 +1159,6 @@ class RedBeatSchedulerEntry(ScheduleEntry):
 
     def reschedule(self, last_run_at=None):
         self.last_run_at = last_run_at or self._default_now()
-        meta = {
-            'last_run_at': self.last_run_at,
-        }
         definition = {
             'name': self.name,
             'task': self.task,
@@ -1094,20 +1170,22 @@ class RedBeatSchedulerEntry(ScheduleEntry):
             'enabled': self.enabled,
             'run_immediately': self.run_immediately,
         }
+        meta = {'last_run_at': self.last_run_at}
         if self.first_run_kwargs:
             definition['first_run_kwargs'] = dict(self.first_run_kwargs)
         immediate = self._strtobool(self.run_immediately)
+        encoded_definition = json.dumps(definition, cls=RedBeatJSONEncoder)
         with get_redis(self.app).pipeline() as pipe:
             pipe.hset(self.key, 'meta', json.dumps(meta, cls=RedBeatJSONEncoder))
-            pipe.hset(self.key, 'definition', json.dumps(definition, cls=RedBeatJSONEncoder))
+            pipe.hset(self.key, 'definition', encoded_definition)
             pipe.zadd(self.app.redbeat_conf.schedule_key, {self.key: self.score})
             if immediate:
-                # Keep legacy immediate rescheduling for a previously phased entry.
                 pipe.hdel(self.key, 'jitter_fingerprint')
                 pipe.sadd("run_immediately", self.key)
             pipe.execute()
         if immediate:
             self.jitter_fingerprint = None
+        self._saved_definition = encoded_definition if self.jitter_fingerprint else None
 
     def is_due(self):
         if not self._strtobool(self.enabled):

@@ -1,10 +1,14 @@
+import json
 from datetime import timedelta
+from functools import partial
 from unittest.mock import patch
 
 import pytest
 from celery.schedules import schedule
-from redis.exceptions import WatchError
+from redis import Redis
+from redis.exceptions import NoPermissionError, ResponseError, WatchError
 
+from redbeat.decoder import to_timestamp
 from redbeat.schedulers import RedBeatScheduler, RedBeatSchedulerEntry
 from tests.test_jitter_concurrent_updates import app as request_app
 from tests.test_jitter_concurrent_updates import create_entry, load
@@ -96,6 +100,114 @@ def test_repeated_deferred_requests_keep_earliest_due_and_latest_payload(app):
     }
 
 
+@pytest.mark.parametrize('change_kwargs', [False, True])
+def test_stale_request_preserves_fields_the_caller_did_not_edit(app, change_kwargs):
+    entry = create_entry(app, kwargs={'payload': {'value': 'old'}}, options={'expires': 120})
+    stale = load(entry)
+    original_schedule = stale.schedule
+    latest = load(entry)
+    latest.kwargs = {'payload': {'value': 'new'}}
+    latest.options = {'expires': 240}
+    accepted_due = NOW + timedelta(seconds=10)
+    latest.request_run(accepted_due)
+
+    if change_kwargs:
+        stale.kwargs['payload']['value'] = 'explicit edit'
+    stale.request_run(NOW + timedelta(seconds=20))
+
+    stored = load(entry)
+    expected_kwargs = {'payload': {'value': 'explicit edit' if change_kwargs else 'new'}}
+    assert stored.kwargs == stale.kwargs == expected_kwargs
+    assert stored.options == stale.options == {'expires': 240}
+    assert stored.last_run_at + stored.schedule.run_every == accepted_due
+    assert stored.entry_id == entry.entry_id
+
+    stored.kwargs['payload']['value'] = 'another edit'
+    stored.update_definition()
+    stale.request_run(NOW + timedelta(seconds=30))
+
+    updated = load(entry)
+    assert updated.kwargs == stale.kwargs == {'payload': {'value': 'another edit'}}
+    assert updated.options == stale.options == {'expires': 240}
+    assert updated.last_run_at + updated.schedule.run_every == accepted_due
+    assert stale.schedule is original_schedule
+    connection = app.redbeat_redis
+    before = connection.hget(stale.key, 'definition')
+    stale.update_definition()
+    assert connection.hget(stale.key, 'definition') == before
+    app.now = lambda: accepted_due
+    assert next(stale).kwargs == updated.kwargs
+
+
+@pytest.mark.parametrize('writer', ['save', 'reschedule'])
+def test_timing_only_request_after_legacy_write_keeps_newer_payload_and_target(app, writer):
+    entry = create_entry(app, options={'expires': 120})
+    entry.options['expires'] = 240
+    getattr(entry, writer)()
+
+    newer = load(entry)
+    newer.options['expires'] = 360
+    newer.target = 'new target'
+    newer.schedule = schedule(120, app=app)
+    newer.reschedule()
+    newer.request_run(NOW + timedelta(seconds=10))
+
+    entry.request_run(NOW, run_immediately=True)
+
+    stored = load(entry)
+    assert stored.options == entry.options == {'expires': 360}
+    assert stored.target == entry.target == 'new target'
+    assert stored.schedule.run_every == entry.schedule.run_every == timedelta(seconds=120)
+    assert entry.schedule.app is app
+    assert next(entry).target == 'new target'
+
+
+@pytest.mark.parametrize('field', ['args', 'kwargs', 'options', 'enabled'])
+def test_stale_request_reserves_with_defaults_for_optional_legacy_fields(app, field):
+    entry = create_entry(app)
+    connection = app.redbeat_redis
+    definition = json.loads(connection.hget(entry.key, 'definition'))
+    del definition[field]
+    connection.hset(entry.key, 'definition', json.dumps(definition))
+
+    entry.request_run(NOW, run_immediately=True)
+
+    stored = load(entry)
+    assert next(stored).name == entry.name
+
+
+def test_stale_request_normalizes_null_legacy_payload_fields(app):
+    entry = create_entry(app, kwargs={'value': 'old'}, options={'expires': 120})
+    newer = load(entry)
+    newer.kwargs = None
+    newer.options = None
+    newer.save()
+
+    entry.request_run(NOW, run_immediately=True)
+
+    outgoing = next(load(entry))
+    assert outgoing.kwargs == outgoing.options == {}
+
+
+def test_stale_request_preserves_inserted_payload_when_legacy_fields_were_absent(app):
+    entry = create_entry(app)
+    connection = app.redbeat_redis
+    definition = json.loads(connection.hget(entry.key, 'definition'))
+    definition.pop('kwargs')
+    definition.pop('options')
+    connection.hset(entry.key, 'definition', json.dumps(definition))
+    stale = load(entry)
+    definition['kwargs'] = {'value': 'new'}
+    definition['options'] = {'expires': 360}
+    connection.hset(entry.key, 'definition', json.dumps(definition))
+
+    stale.request_run(NOW, run_immediately=True)
+
+    outgoing = next(load(entry))
+    assert outgoing.kwargs == {'value': 'new'}
+    assert outgoing.options == {'expires': 360}
+
+
 @pytest.mark.parametrize('new_interval', [60, 120])
 @pytest.mark.parametrize('request_seconds', [10, 40])
 def test_refresh_preserves_pending_first_arguments_and_earliest_deadline(
@@ -154,19 +266,127 @@ def test_legacy_immediate_write_does_not_inherit_a_managed_deadline(app, writer,
     assert load(original).total_run_count == 1
 
 
-def test_definition_update_preserves_complete_pending_state(app):
+@pytest.mark.parametrize('guarded_save', [False, True])
+def test_definition_update_preserves_complete_pending_state(app, guarded_save):
     entry = create_entry(app)
     entry.request_run(NOW + timedelta(seconds=20))
     before = app.redbeat_redis.hgetall(entry.key)
-    score = app.redbeat_redis.zscore(app.redbeat_conf.schedule_key, entry.key)
+    index = app.redbeat_conf.schedule_key
+    score = app.redbeat_redis.zscore(index, entry.key) + 5
+    app.redbeat_redis.zadd(index, {entry.key: score})
     entry.kwargs = {'value': 'updated'}
     entry.run_immediately = True
-    entry.update_definition()
+    if guarded_save:
+        entry.save(guarded=True)
+    else:
+        entry.update_definition()
     after = app.redbeat_redis.hgetall(entry.key)
     assert after['meta'] == before['meta']
     assert after['jitter_fingerprint'] == before['jitter_fingerprint']
-    assert app.redbeat_redis.zscore(app.redbeat_conf.schedule_key, entry.key) == score
+    assert app.redbeat_redis.zscore(index, entry.key) == score
     assert load(entry)._strtobool(load(entry).run_immediately)
+
+
+@pytest.mark.parametrize('guarded_save', [False, True])
+@pytest.mark.parametrize('pending', [False, True])
+def test_only_guarded_save_restores_missing_score_from_current_deadline(app, pending, guarded_save):
+    first_due = NOW + timedelta(seconds=40, microseconds=125000)
+    entry = create_entry(app, first_due, first_run_kwargs={'bootstrap': 'first'})
+    stale = load(entry)
+    due = first_due
+    if pending:
+        due = NOW + timedelta(seconds=20, microseconds=250000)
+        entry.request_run(due, preserve_first_run_kwargs=True)
+    connection = app.redbeat_redis
+    schedule_key = app.redbeat_conf.schedule_key
+    before = connection.hgetall(entry.key)
+    connection.zrem(schedule_key, entry.key)
+
+    saved = stale.save(guarded=True) if guarded_save else stale.update_definition()
+
+    assert saved is stale
+    assert connection.hgetall(entry.key) == before
+    expected_score = to_timestamp(due) if guarded_save else None
+    assert connection.zscore(schedule_key, entry.key) == expected_score
+    stored = load(entry)
+    assert stored.last_run_at + stored.schedule.run_every == due
+    assert not connection.sismember('run_immediately', entry.key)
+    if not guarded_save:
+        return
+    scheduler = RedBeatScheduler(app, lazy=True, max_interval=3600)
+    try:
+        with patch.object(app, 'send_task') as publish:
+            app.now = lambda: due - timedelta(microseconds=1)
+            scheduler.tick()
+            publish.assert_not_called()
+            app.now = lambda: due
+            scheduler.tick()
+            publish.assert_called_once()
+    finally:
+        scheduler.close()
+
+
+def test_guarded_save_without_timing_leaves_score_absent(app):
+    entry = create_entry(app)
+    connection = app.redbeat_redis
+    schedule_key = app.redbeat_conf.schedule_key
+    connection.hdel(entry.key, 'meta')
+    connection.zrem(schedule_key, entry.key)
+
+    entry.kwargs = {'updated': True}
+    entry.save(guarded=True)
+
+    assert load(entry).kwargs == {'updated': True}
+    assert connection.hget(entry.key, 'meta') is None
+    assert connection.zscore(schedule_key, entry.key) is None
+
+
+@pytest.mark.parametrize('guarded_save', [False, True])
+@pytest.mark.parametrize('denied', ['zscore', 'zadd', 'hset'])
+def test_managed_write_with_restricted_permissions_on_real_redis(request, denied, guarded_save):
+    standalone_app = request.getfixturevalue('redis_app')
+    standalone_app.now = lambda: NOW
+    entry = create_entry(standalone_app, kwargs={'value': 'old'})
+    admin = standalone_app.redbeat_redis
+    try:
+        admin.execute_command(
+            'ACL',
+            'SETUSER',
+            'definition-only',
+            'on',
+            'nopass',
+            '~*',
+            '+@all',
+            f'-{denied}',
+        )
+    except ResponseError as error:
+        if str(error).lower().startswith("unknown command 'acl'"):
+            pytest.skip('The isolated Redis does not support ACLs')
+        raise
+    socket = admin.connection_pool.connection_kwargs['path']
+    restricted = Redis(unix_socket_path=socket, username='definition-only', decode_responses=True)
+    schedule_key = standalone_app.redbeat_conf.schedule_key
+    score = admin.zscore(schedule_key, entry.key)
+    before = admin.hgetall(entry.key)
+    admin.zrem(schedule_key, entry.key)
+    write = partial(entry.save, guarded=True) if guarded_save else entry.update_definition
+    denied_write = denied == 'hset' or (guarded_save and denied == 'zadd')
+    try:
+        standalone_app.redbeat_redis = restricted
+        entry.kwargs = {'value': 'new'}
+        if denied_write:
+            with pytest.raises(NoPermissionError):
+                write()
+        else:
+            write()
+    finally:
+        standalone_app.redbeat_redis = admin
+        restricted.close()
+    if denied_write:
+        assert admin.hgetall(entry.key) == before
+    expected_score = score if guarded_save and not denied_write else None
+    assert admin.zscore(schedule_key, entry.key) == expected_score
+    assert load(entry).kwargs == {'value': 'old' if denied_write else 'new'}
 
 
 @pytest.mark.parametrize('run_immediately', [False, True])
