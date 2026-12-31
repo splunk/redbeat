@@ -5,6 +5,7 @@
 
 
 import json
+import re
 import ssl
 import warnings
 from datetime import MINYEAR, datetime, timedelta, timezone
@@ -439,12 +440,22 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         return schedule_objects
 
     @classmethod
-    def delete_schedules_by_target(cls, target, app=None):
-        ensure_conf(app)
+    def delete_schedules_by_target(cls, target, app=None, name_prefix=None):
+        conf = ensure_conf(app)
         connection = get_redis(app)
-        schedules_keys = connection.scan_iter(f"*{target};*")
-        for schedule_key in schedules_keys:
-            connection.delete(schedule_key)
+        if name_prefix is None:
+            keys = connection.scan_iter(f"*{target};*")
+        else:
+            # Redis matches encoded key bytes, including bytes that look like glob syntax.
+            stem = connection.get_encoder().encode(f'{conf.key_prefix}{name_prefix}{target};')
+            pattern = re.sub(rb'[*?\[\]\\]', rb'\\\g<0>', stem) + b'*'
+            keys = connection.scan_iter(pattern)
+
+        for key in keys:
+            with connection.pipeline() as pipe:
+                pipe.zrem(conf.schedule_key, key)
+                pipe.delete(key)
+                pipe.execute()
 
     @classmethod
     def get_schedules(cls, app=None):
@@ -495,7 +506,7 @@ class RedBeatSchedulerEntry(ScheduleEntry):
     def rank(self):
         return get_redis(self.app).zrank(self.app.redbeat_conf.schedule_key, self.key)
 
-    def save(self, *, guarded=False):
+    def save(self, guarded=False):
         """
         Save an entry, optionally checking an existing entry's identity and policy.
 
@@ -555,7 +566,7 @@ class RedBeatSchedulerEntry(ScheduleEntry):
             raise KeyError(self.key)
 
     @_retry_watch_conflicts
-    def save_guarded(self, *, create=False):
+    def save_guarded(self, create=False):
         """
         Save a loaded ordinary entry without overwriting a new managed policy.
 
@@ -657,7 +668,7 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         return due.astimezone(timezone.utc)
 
     @_retry_watch_conflicts
-    def save_with_first_due(self, first_due, fingerprint, *, first_run_kwargs=None):
+    def save_with_first_due(self, first_due, fingerprint, first_run_kwargs=None):
         """
         Create a phased interval entry with its exact first due time.
 
@@ -724,7 +735,7 @@ class RedBeatSchedulerEntry(ScheduleEntry):
 
     @_retry_watch_conflicts
     def request_run(
-        self, due, *, run_immediately=False, fingerprint=None, preserve_first_run_kwargs=False
+        self, due, run_immediately=False, fingerprint=None, preserve_first_run_kwargs=False
     ):
         """
         Request a managed run using the earliest pending request deadline.
@@ -862,7 +873,7 @@ class RedBeatSchedulerEntry(ScheduleEntry):
         return self
 
     @_retry_watch_conflicts
-    def update_definition(self, *, repair_score=False):
+    def update_definition(self, repair_score=False):
         """
         Update a managed entry's payload without changing its saved timing.
 
@@ -1017,7 +1028,7 @@ class RedBeatSchedulerEntry(ScheduleEntry):
             return None
 
     @_retry_watch_conflicts
-    def _save_phased_reservation(self, entry, meta, *, policy=None):
+    def _save_phased_reservation(self, entry, meta, policy=None):
         """
         Save a phased reservation without replacing a newer task definition.
 
