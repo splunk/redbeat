@@ -3,6 +3,7 @@ Splunk-maintained changes
   These additions are maintained in splunk/redbeat and are recorded separately
   from the upstream RedBeat release history below.
 
+  - Require redis-py 6.1.1 or later for transactional Redis Cluster support.
   - Add RedBeatSchedulerEntry.save_with_first_due() to create an interval
     entry with an application-selected timezone-aware first due time.
     Normalize it to UTC while preserving fractional seconds in metadata.

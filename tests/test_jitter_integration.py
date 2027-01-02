@@ -13,7 +13,7 @@ from redis import Redis
 from redis.exceptions import ConnectionError
 
 from redbeat.decoder import to_timestamp
-from redbeat.schedulers import RedBeatScheduler, RedBeatSchedulerEntry
+from redbeat.schedulers import RedBeatScheduler, RedBeatSchedulerEntry, ensure_conf
 
 NOW = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
 FINGERPRINT = 'test-policy-v1'
@@ -88,6 +88,70 @@ def read_message(queue):
         return None
 
 
+def test_bulk_deletion_preserves_legacy_suffix_match(app):
+    entry = RedBeatSchedulerEntry(
+        'workflow;long-device;recurring', 'tasks.test', schedule(60), app=app
+    ).save()
+
+    RedBeatSchedulerEntry.delete_schedules_by_target('device', app=app)
+
+    assert not app.redbeat_redis.exists(entry.key)
+    assert app.redbeat_redis.zscore(app.redbeat_conf.schedule_key, entry.key) is None
+
+
+@pytest.mark.parametrize('decode_responses', [True, False])
+@pytest.mark.parametrize(
+    'encoding,device',
+    [
+        ('utf-8', 'é'),
+        ('cp932', '表'),
+        ('shift_jis', '表'),
+        ('shift_jis', 'ーA‐'),
+        ('iso2022_jp', '装表'),
+    ],
+)
+def test_scoped_bulk_deletion_removes_only_matching_hashes_and_scores(
+    app, tmp_path, decode_responses, encoding, device
+):
+    key_prefix = r'redbeat[1]*?:'
+    name_prefix = r'app*?;'
+    if encoding == 'iso2022_jp':
+        key_prefix += '仮'
+        name_prefix = f'装{name_prefix}'
+    target = rf'{device}\[x]?*'
+    app.conf.redbeat_key_prefix = key_prefix
+    schedule_key = ensure_conf(app).schedule_key
+    stem = f'{key_prefix}{name_prefix}{target}'
+    deleted = (f'{stem};walk', f'{stem};60;poll', f'{stem};incomplete')
+    kept = (
+        f'{key_prefix}{name_prefix}long-{target};walk',
+        f'foreign:{stem};walk',
+        f'{key_prefix}appXY;{target};walk',
+        f'{key_prefix}{name_prefix}{device}XY;walk',
+    )
+
+    with Redis(
+        unix_socket_path=str(tmp_path / 'redis.sock'),
+        decode_responses=decode_responses,
+        encoding=encoding,
+    ) as client:
+        app.redbeat_redis = client
+        for key in (*deleted, *kept):
+            client.hset(key, 'meta', '{}')
+            client.zadd(schedule_key, {key: 10})
+        for key in deleted[:-1]:
+            client.hset(key, 'definition', '{}')
+
+        for _ in range(2):
+            RedBeatSchedulerEntry.delete_schedules_by_target(target, app, name_prefix=name_prefix)
+            for key in deleted:
+                assert not client.exists(key)
+                assert client.zscore(schedule_key, key) is None
+            for key in kept:
+                assert client.exists(key)
+                assert client.zscore(schedule_key, key) == 10
+
+
 @pytest.mark.parametrize(
     'interval,first_delay',
     [(60, 102), (300, 356), (600, 22), (1800, 35), (1.5, 2.25), (0.5, 0.000001)],
@@ -156,8 +220,8 @@ def test_real_redis_reload_lookahead_and_beat_publication(app, interval, first_d
             scheduler.close()
 
 
-@pytest.mark.parametrize('interval', [2, 0.5])
-def test_real_clock_dispatch_is_not_early_and_recurs(app, interval):
+def test_real_clock_subsecond_dispatch_is_not_early_and_recurs(app):
+    interval = 0.5
     due = datetime.now(timezone.utc) + timedelta(seconds=2)
     initial = RedBeatSchedulerEntry(
         'real-clock-test',

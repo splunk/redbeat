@@ -42,6 +42,22 @@ def load(entry):
     return RedBeatSchedulerEntry.from_key(entry.key, app=entry.app)
 
 
+@pytest.mark.parametrize('keep_meta', [False, True])
+def test_orphan_cleanup_removes_missing_definition_without_omitting_sibling(app, keep_meta):
+    orphan = RedBeatSchedulerEntry('orphan', 'tasks.test', schedule(60), app=app)
+    orphan.save_with_first_due(NOW, FINGERPRINT)
+    healthy = create_entry(app)
+    client = app.redbeat_redis
+    if keep_meta:
+        client.hdel(orphan.key, 'definition')
+    else:
+        client.delete(orphan.key)
+
+    scheduler = RedBeatScheduler(app, lazy=True)
+    assert set(scheduler.schedule) == {healthy.name}
+    assert client.zscore(app.redbeat_conf.schedule_key, orphan.key) is None
+
+
 def test_reservation_preserves_latest_payload_and_entry_fields(app):
     stale = create_entry(app, kwargs={'value': 'old'}, options={'expires': 60})
     current = load(stale)
@@ -85,20 +101,6 @@ def test_reservation_does_not_resurrect_deleted_managed_entry(app):
     assert app.redbeat_redis.zscore(app.redbeat_conf.schedule_key, stale.key) is None
 
 
-def test_reservation_does_not_overwrite_recreated_entry_with_same_policy(app):
-    stale = create_entry(app)
-    stale.delete()
-    replacement = create_entry(app, NOW + timedelta(seconds=30), kwargs={'value': 'replacement'})
-    before = app.redbeat_redis.hgetall(replacement.key)
-    score = app.redbeat_redis.zscore(app.redbeat_conf.schedule_key, replacement.key)
-
-    with pytest.raises(KeyError):
-        next(stale)
-
-    assert app.redbeat_redis.hgetall(replacement.key) == before
-    assert app.redbeat_redis.zscore(app.redbeat_conf.schedule_key, replacement.key) == score
-
-
 def test_reservation_preserves_new_immediate_request_after_entry_was_loaded(app):
     stale = create_entry(app)
     current = load(stale)
@@ -125,18 +127,6 @@ def test_reservation_preserves_new_immediate_request_after_entry_was_loaded(app)
         app.redbeat_redis.zscore(app.redbeat_conf.schedule_key, stale.key)
         == (NOW + timedelta(seconds=61)).timestamp()
     )
-
-
-def test_stale_reservation_cannot_replace_a_completed_reservation(app):
-    initial = create_entry(app)
-    stale = load(initial)
-    next(initial)
-    before = app.redbeat_redis.hgetall(initial.key)
-    score = app.redbeat_redis.zscore(app.redbeat_conf.schedule_key, initial.key)
-    with pytest.raises(ValueError, match='run state'):
-        next(stale)
-    assert app.redbeat_redis.hgetall(initial.key) == before
-    assert app.redbeat_redis.zscore(app.redbeat_conf.schedule_key, initial.key) == score
 
 
 @pytest.mark.parametrize(

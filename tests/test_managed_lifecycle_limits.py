@@ -514,6 +514,7 @@ def test_entry_load_uses_existing_hget_pattern_and_preserves_creation_identity(a
     commands = []
 
     def execute(pipe, *args, **kwargs):
+        assert pipe.transaction
         commands.extend(command for command, _ in pipe.command_stack)
         return original_execute(pipe, *args, **kwargs)
 

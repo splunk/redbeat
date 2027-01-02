@@ -1,7 +1,7 @@
 # Packages dependencies
 celery>=5.0
 python-dateutil
-redis>=3.2
+redis>=6.1.1
 tenacity
 backports.zoneinfo>=0.2.1; python_version < "3.9.0"
 pytz

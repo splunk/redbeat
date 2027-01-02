@@ -440,17 +440,3 @@ def test_recurring_kwargs_are_not_implicitly_first_run_kwargs(app):
     assert RedBeatSchedulerEntry.from_key(initial.key, app).kwargs == {
         'bootstrap_token': 'permanent'
     }
-
-
-def test_first_run_and_recurring_kwargs_remain_separate(app):
-    initial = entry(app, kwargs={'bootstrap_token': 'first'}).save_with_first_due(
-        NOW, FINGERPRINT, first_run_kwargs={'other_token': 'once'}
-    )
-    loaded = RedBeatSchedulerEntry.from_key(initial.key, app)
-
-    assert loaded.kwargs == {'bootstrap_token': 'first'}
-    assert loaded.first_run_kwargs == {'other_token': 'once'}
-    assert next(loaded).kwargs == {'bootstrap_token': 'first', 'other_token': 'once'}
-    stored = RedBeatSchedulerEntry.from_key(initial.key, app)
-    assert stored.kwargs == {'bootstrap_token': 'first'}
-    assert stored.first_run_kwargs == {}

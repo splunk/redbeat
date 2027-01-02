@@ -3,14 +3,50 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
+from celery.schedules import schedule
 
 from redbeat.decoder import RedBeatJSONEncoder
+from redbeat.schedulers import RedBeatSchedulerEntry
 from tests.test_jitter_concurrent_updates import app as efficiency_app
 from tests.test_jitter_concurrent_updates import create_entry, load
 from tests.test_jitter_integration import NOW
 from tests.test_jitter_integration import app as redis_app  # noqa: F401
 
 app = efficiency_app
+
+
+@pytest.mark.parametrize(
+    'operation, expected_reads',
+    [('create_guarded', 5), ('save_guarded', 7), ('request_run', 4), ('update_definition', 3)],
+)
+def test_guarded_operations_read_hash_fields_with_hget(app, operation, expected_reads):
+    if operation in ('create_guarded', 'save_guarded'):
+        entry = RedBeatSchedulerEntry(
+            'ordinary-entry', 'tasks.test', schedule(60, app=app), app=app
+        )
+        if operation == 'save_guarded':
+            entry = entry.save_guarded(create=True)
+    else:
+        entry = create_entry(app)
+
+    pipeline_class = type(app.redbeat_redis.pipeline())
+    execute_command = pipeline_class.execute_command
+    reads = []
+
+    def record(pipe, command, *args, **kwargs):
+        if command in ('HGET', 'HMGET'):
+            reads.append(command)
+        return execute_command(pipe, command, *args, **kwargs)
+
+    with patch.object(pipeline_class, 'execute_command', record):
+        if operation == 'create_guarded':
+            entry.save_guarded(create=True)
+        elif operation == 'request_run':
+            entry.request_run(NOW + timedelta(seconds=20))
+        else:
+            getattr(entry, operation)()
+
+    assert reads == ['HGET'] * expected_reads
 
 
 @pytest.mark.parametrize('run_immediately', [False, True])

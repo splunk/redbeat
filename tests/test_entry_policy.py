@@ -155,7 +155,8 @@ def test_fingerprint_only_proposal_keeps_normal_following_due(app, fingerprint):
     assert score(entry) == (NOW + timedelta(seconds=60)).timestamp()
 
 
-def test_disable_removes_policy_during_reservation_and_allows_ordinary_updates(app):
+@pytest.mark.parametrize('guarded_save', [False, True])
+def test_disable_removes_policy_during_reservation_and_allows_ordinary_updates(app, guarded_save):
     entry = create_entry(app)
     app.conf.redbeat_entry_policy = lambda following: (NOW + timedelta(seconds=60), None)
     next(entry)
@@ -164,7 +165,9 @@ def test_disable_removes_policy_during_reservation_and_allows_ordinary_updates(a
     app.conf.redbeat_entry_policy = None
     updated.schedule = schedule(120, app=app)
     updated.run_immediately = True
-    updated = updated.save_guarded()
+    saved = updated.save(guarded=True) if guarded_save else updated.save_guarded()
+    assert saved is not updated
+    updated = saved
     assert updated.last_run_at == NOW
     assert updated.total_run_count == 1
     assert updated.is_due()[0]
@@ -172,17 +175,24 @@ def test_disable_removes_policy_during_reservation_and_allows_ordinary_updates(a
     assert load(updated).total_run_count == 2
     assert score(updated) == (NOW + timedelta(seconds=120)).timestamp()
     with pytest.raises(EntryPolicyChanged):
-        entry.update_definition()
+        if guarded_save:
+            entry.save(guarded=True)
+        else:
+            entry.update_definition()
 
 
-def test_loaded_legacy_save_cannot_overwrite_first_policy_adoption(app):
+@pytest.mark.parametrize('guarded_save', [False, True])
+def test_loaded_legacy_save_cannot_overwrite_first_policy_adoption(app, guarded_save):
     stale = legacy_entry(app)
     app.conf.redbeat_entry_policy = phase_following
     next(load(stale))
     before = app.redbeat_redis.hgetall(stale.key)
     stale.kwargs = {'value': 'new'}
     with pytest.raises(EntryPolicyChanged):
-        stale.save_guarded()
+        if guarded_save:
+            stale.save(guarded=True)
+        else:
+            stale.save_guarded()
     assert app.redbeat_redis.hgetall(stale.key) == before
     assert score(stale) == (NOW + timedelta(seconds=80)).timestamp()
 
